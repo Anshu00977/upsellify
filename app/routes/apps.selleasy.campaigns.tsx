@@ -4,8 +4,9 @@ import { authenticate } from "../shopify.server";
 import db from "../db.server";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  try {
   const { session, admin } = await authenticate.public.appProxy(request);
-  if (!session) return json({ campaigns: [] }, { status: 401 });
+  if (!session) return json({ campaigns: [] });
 
   const url = new URL(request.url);
   const productId = url.searchParams.get("productId");
@@ -20,7 +21,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     where: {
       shop: session.shop,
       status: "ACTIVE",
-      placement: "PRODUCT_PAGE",
+      placement: url.searchParams.get("placement") || "PRODUCT_PAGE",
       deletedAt: null,
       AND: [
         { OR: [{ startDate: null }, { startDate: { lte: now } }] },
@@ -47,11 +48,16 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       filtered.push(c);
       continue;
     }
+    if (!admin) continue;
     const colIds = c.triggers
       .filter((t) => t.resourceType === "collection")
       .map((t) => t.resourceId);
-    if (await productInAnyCollection(admin, session.shop, gid, colIds)) {
-      filtered.push(c);
+    try {
+      if (await productInAnyCollection(admin, session.shop, gid, colIds)) {
+        filtered.push(c);
+      }
+    } catch {
+      // skip this campaign if collection lookup fails
     }
   }
 
@@ -108,6 +114,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     { campaigns: [payload] },
     { headers: { "Cache-Control": "private, max-age=30" } },
   );
+  } catch (e) {
+    console.error("[selleasy proxy error]", e);
+    return json({ campaigns: [] });
+  }
 };
 
 function interpolate(template: string, c: any): string {
@@ -178,3 +188,4 @@ async function fetchCollectionProducts(admin: any, collectionId: string): Promis
   const data = await res.json();
   return data.data?.collection?.products?.nodes?.map((n: any) => n.id) || [];
 }
+

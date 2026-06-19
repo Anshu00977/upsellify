@@ -1,4 +1,4 @@
-(function () {
+﻿(function () {
   "use strict";
   if (!window.location.pathname.includes("/products/")) return;
   if (window.__selleasyInited) return;
@@ -10,6 +10,7 @@
   const ROUTES = {
     product: (h) => `/products/${h}.js`,
     campaigns: (pid) => `/apps/selleasy/campaigns?productId=${pid}`,
+    campaignsPopup: (pid) => `/apps/selleasy/campaigns?productId=${pid}&placement=ATC_POPUP`,
     cartAdd: "/cart/add.js",
     cart: "/cart",
   };
@@ -24,6 +25,29 @@
     layoutType: "FBT_LIST",
   };
 
+  const popupState = {
+    campaign: null,
+    trigger: null,
+    offers: [],
+    overlayEl: null,
+    capturedVariantId: null,
+    capturedQuantity: 1,
+    currentTierIdx: 0,
+    offersReady: false,
+    showOnReady: false,
+  };
+
+  const SL_TYPE_LABELS = {
+    FBT_LIST: "FBT List",
+    FBT_AMAZON: "FBT Amazon",
+    FBT_CLASSIC: "FBT Classic",
+    FBT_ATC_POPUP: "FBT Popup",
+    ADDON_LIST: "Add-on List",
+    ADDON_CAROUSEL: "Add-on Carousel",
+    ADDON_GRID: "Add-on Grid",
+    CART_UPSELL: "Cart Upsell",
+  };
+
   const money = (cents, currency) =>
     new Intl.NumberFormat(document.documentElement.lang || "en", {
       style: "currency", currency: currency || "USD",
@@ -35,53 +59,127 @@
   const getVariant = (p, id) =>
     p.variants.find((v) => v.id === Number(id)) || p.variants[0];
 
-  // ── Bootstrap
+  // â”€â”€ Bootstrap
   fetch(ROUTES.product(handle))
     .then((r) => r.json())
     .then(async (product) => {
-      const res = await fetch(ROUTES.campaigns(product.id), { credentials: "same-origin" })
-        .then((r) => r.json()).catch(() => ({ campaigns: [] }));
-      const campaign = res.campaigns?.[0];
-      if (!campaign) return;
+      const [mainRes, popupRes] = await Promise.all([
+        fetch(ROUTES.campaigns(product.id), { credentials: "same-origin" })
+          .then((r) => r.json()).catch(() => ({ campaigns: [] })),
+        fetch(ROUTES.campaignsPopup(product.id), { credentials: "same-origin" })
+          .then((r) => r.json()).catch(() => ({ campaigns: [] })),
+      ]);
 
-      state.campaign = campaign;
-      state.layoutType = campaign.type || "FBT_LIST";
+      const campaign = mainRes.campaigns?.[0];
+      const popupCampaign = popupRes.campaigns?.[0];
 
-      state.trigger = {
-        product,
-        selectedVariantId: product.variants[0].id,
-        quantity: 1,
-        selected: true,
-      };
+      console.log("[selleasy] mainRes:", JSON.stringify(mainRes));
+      console.log("[selleasy] campaign found:", !!campaign, campaign?.id, campaign?.type);
 
-      const offers = await Promise.all(
-        campaign.offers.map((o) =>
-          fetch(ROUTES.product(o.handle)).then((r) => r.json()).catch(() => null),
-        ),
-      );
+      if (campaign) {
+        state.campaign = campaign;
+        state.layoutType = campaign.type || "FBT_LIST";
+        // Read currently selected variant from the native theme picker
+        const _triggerForm = document.querySelector("form[action*='/cart/add']");
+        const _triggerInput = _triggerForm?.querySelector('[name="id"]');
+        const _initVariantId = _triggerInput?.value ? Number(_triggerInput.value) : product.variants[0].id;
 
-      state.offers = offers.filter(Boolean).map((p) => {
-        let variantId = p.variants[0].id;
-        if (campaign.settings?.autoMatchVariants) {
-          const triggerVariantName = product.variants[0].title;
-          const match = p.variants.find((v) => v.title === triggerVariantName);
-          if (match) variantId = match.id;
-        }
-        return {
-          product: p,
-          selected: !campaign.settings?.doNotPreselect,
-          selectedVariantId: variantId,
+        state.trigger = {
+          product,
+          selectedVariantId: _initVariantId,
           quantity: 1,
+          selected: true,
         };
-      });
 
-      mount();
+        // Keep trigger variant in sync with native theme picker changes
+        if (_triggerInput) {
+          _triggerInput.addEventListener("change", () => {
+            if (_triggerInput.value) {
+              state.trigger.selectedVariantId = Number(_triggerInput.value);
+              if (state.mountEl) { renderBody(); renderTotal(); }
+            }
+          });
+        }
+        // Some themes fire custom events instead of input change
+        ["variant:change", "variantChange", "product:variant:change"].forEach((evtName) => {
+          document.addEventListener(evtName, () => {
+            const v = _triggerForm?.querySelector('[name="id"]')?.value;
+            if (v) {
+              state.trigger.selectedVariantId = Number(v);
+              if (state.mountEl) { renderBody(); renderTotal(); }
+            }
+          });
+        });
+        const offers = await Promise.all(
+          campaign.offers.map((o) =>
+            fetch(ROUTES.product(o.handle)).then((r) => r.json()).catch(() => null),
+          ),
+        );
+        state.offers = offers.filter(Boolean).map((p) => {
+          let variantId = p.variants[0].id;
+          if (campaign.settings?.autoMatchVariants) {
+            const triggerVariantName = product.variants[0].title;
+            const match = p.variants.find((v) => v.title === triggerVariantName);
+            if (match) variantId = match.id;
+          }
+          return {
+            product: p,
+            selected: !campaign.settings?.doNotPreselect,
+            selectedVariantId: variantId,
+            quantity: 1,
+          };
+        });
+        console.log("[selleasy] offers loaded:", state.offers.length, "calling mount()");
+        mount();
+      }
+
+      if (popupCampaign) {
+        popupState.campaign = popupCampaign;
+        popupState.trigger = {
+          product,
+          selectedVariantId: product.variants[0].id,
+          quantity: 1,
+          selected: true,
+        };
+        // Register interceptor NOW â€” before offer fetches â€” so any ATC click is caught
+        mountPopupOverlay();
+        interceptAtcButton();
+
+        const popupOffers = await Promise.all(
+          popupCampaign.offers.map((o) =>
+            fetch(ROUTES.product(o.handle)).then((r) => r.json()).catch(() => null),
+          ),
+        );
+        popupState.offers = popupOffers.filter(Boolean).map((p) => {
+          let variantId = p.variants[0].id;
+          if (popupCampaign.settings?.autoMatchVariants) {
+            const triggerVariantName = product.variants[0].title;
+            const match = p.variants.find((v) => v.title === triggerVariantName);
+            if (match) variantId = match.id;
+          }
+          return {
+            product: p,
+            selected: !popupCampaign.settings?.doNotPreselect,
+            selectedVariantId: variantId,
+            quantity: 1,
+          };
+        });
+        popupState.offersReady = true;
+        // If user already clicked ATC during loading, render and show now
+        if (popupState.showOnReady) {
+          popupState.showOnReady = false;
+          renderPopup();
+          popupState.overlayEl.removeAttribute("hidden");
+          document.body.style.overflow = "hidden";
+        }
+      }
     })
     .catch((e) => console.error("[selleasy]", e));
 
   function mount() {
     const block = document.querySelector("[data-selleasy-block]");
     const embed = document.querySelector("[data-selleasy-embed]");
+    console.log("[selleasy] mount() block:", !!block, "embed:", !!embed);
     if (block) {
       state.mountEl = block;
       if (embed) embed.style.display = "none";
@@ -95,6 +193,9 @@
 
     applyAppearance();
     render();
+    if (state.layoutType === "ADDON_CAROUSEL") {
+      interceptMainAtcForAddon();
+    }
   }
 
   function applyAppearance() {
@@ -110,6 +211,34 @@
 
   function render() {
     const c = state.campaign;
+    console.log("[selleasy] render() layoutType:", state.layoutType, "mountEl:", !!state.mountEl, "title:", c?.title);
+
+    // Product add-ons layouts
+    if (state.layoutType.startsWith("ADDON_")) {
+      renderAddon();
+      return;
+    }
+
+    // Classic has its own layout - CTA goes above rows, custom structure
+    if (state.layoutType === "FBT_CLASSIC") {
+      state.mountEl.innerHTML = `
+        <div class="sl-fbt sl-fbt--classic">
+          <div class="sl-fbt__head">
+            <h3 class="sl-fbt__title">${escapeHtml(c.title)}</h3>
+            ${c.subtitle ? `<p class="sl-fbt__subtitle">${escapeHtml(c.subtitle)}</p>` : ""}
+          </div>
+          ${renderTierTabs()}
+          <div data-role="body"></div>
+          <div class="sl-fbt__error" data-role="error" hidden></div>
+        </div>
+      `;
+      wireTierTabs();
+      renderBody();
+      state.mountEl.querySelector("[data-role=cta]").addEventListener("click", addBundleToCart);
+      return;
+    }
+
+    // Default (List + Amazon)
     state.mountEl.innerHTML = `
       <div class="sl-fbt sl-fbt--${state.layoutType.toLowerCase().replace("fbt_", "")}">
         <div class="sl-fbt__head">
@@ -183,64 +312,108 @@
     });
   }
 
-  // function renderAmazonLayout(el) {
-  //   const all = [state.trigger, ...state.offers];
-  //   el.innerHTML = `
-  //     <div class="sl-fbt__amazon">
-  //       ${all.map((item, i) => {
-  //         const img = item.product.featured_image || item.product.images?.[0];
-  //         const isTrigger = i === 0;
-  //         return `
-  //           ${i > 0 ? `<span class="sl-fbt__amazon-plus">+</span>` : ""}
-  //           <div class="sl-fbt__amazon-item ${!item.selected && !isTrigger ? "is-unchecked" : ""}">
-  //             ${!isTrigger ? `
-  //               <label class="sl-fbt__check sl-fbt__check--overlay">
-  //                 <input type="checkbox" data-role="item-check" data-idx="${i - 1}" ${item.selected ? "checked" : ""} />
-  //                 <span class="sl-fbt__box"></span>
-  //               </label>` : ""}
-  //             ${img ? `<img src="${img}" alt="" />` : `<div class="sl-fbt__img--ph"></div>`}
-  //             <div class="sl-fbt__amazon-name">${escapeHtml(item.product.title)}</div>
-  //             <div class="sl-fbt__price">${priceHTML(getVariant(item.product, item.selectedVariantId))}</div>
-  //           </div>
-  //         `;
-  //       }).join("")}
-  //     </div>
-  //   `;
-  //   el.querySelectorAll("input[data-role=item-check]").forEach((cb) => {
-  //     cb.addEventListener("change", (e) => {
-  //       state.offers[Number(e.target.dataset.idx)].selected = e.target.checked;
-  //       renderBody();
-  //       renderTotal();
-  //     });
-  //   });
-  // }
+  function renderAmazonLayout(el) {
+    const all = [state.trigger, ...state.offers];
+    el.innerHTML = `
+      <div class="sl-fbt__amazon">
+        ${all.map((item, i) => {
+          const img = item.product.featured_image || item.product.images?.[0];
+          const isTrigger = i === 0;
+          return `
+            ${i > 0 ? `<span class="sl-fbt__amazon-plus">+</span>` : ""}
+            <div class="sl-fbt__amazon-item ${!item.selected && !isTrigger ? "is-unchecked" : ""}">
+              ${!isTrigger ? `
+                <label class="sl-fbt__check sl-fbt__check--overlay">
+                  <input type="checkbox" data-role="item-check" data-idx="${i - 1}" ${item.selected ? "checked" : ""} />
+                  <span class="sl-fbt__box"></span>
+                </label>` : ""}
+              ${img ? `<img src="${img}" alt="" />` : `<div class="sl-fbt__img--ph"></div>`}
+              <div class="sl-fbt__amazon-name">${escapeHtml(item.product.title)}</div>
+              <div class="sl-fbt__price">${priceHTML(getVariant(item.product, item.selectedVariantId))}</div>
+            </div>
+          `;
+        }).join("")}
+      </div>
+    `;
+    el.querySelectorAll("input[data-role=item-check]").forEach((cb) => {
+      cb.addEventListener("change", (e) => {
+        state.offers[Number(e.target.dataset.idx)].selected = e.target.checked;
+        renderBody();
+        renderTotal();
+      });
+    });
+  }
 
-  // function renderClassicLayout(el) {
-  //   el.innerHTML = `
-  //     <div class="sl-fbt__classic-grid">
-  //       ${[state.trigger, ...state.offers].map((item, i, arr) => {
-  //         const img = item.product.featured_image || item.product.images?.[0];
-  //         return `
-  //           <div class="sl-fbt__classic-tile">
-  //             ${img ? `<img src="${img}" alt="" />` : `<div class="sl-fbt__img--ph"></div>`}
-  //             ${i < arr.length - 1 ? `<span class="sl-fbt__plus-small">+</span>` : ""}
-  //           </div>
-  //         `;
-  //       }).join("")}
-  //     </div>
-  //     <div data-role="classic-list"></div>
-  //   `;
-  //   const list = el.querySelector("[data-role=classic-list]");
-  //   const tDiv = document.createElement("div");
-  //   list.appendChild(tDiv);
-  //   renderRow(tDiv, state.trigger, true);
-  //   state.offers.forEach((o, i) => {
-  //     const d = document.createElement("div");
-  //     d.style.marginTop = "8px";
-  //     list.appendChild(d);
-  //     renderRow(d, o, false, i);
-  //   });
-  // }
+  function renderClassicLayout(el) {
+    const c = state.campaign;
+
+    el.innerHTML = `
+      <div class="sl-fbt__classic-grid">
+        ${[state.trigger, ...state.offers].map((item, i, arr) => {
+          const img = item.product.featured_image || item.product.images?.[0];
+          return `
+            <div class="sl-fbt__classic-tile">
+              ${img ? `<img src="${img}" alt="" />` : `<div class="sl-fbt__img--ph"></div>`}
+              ${i < arr.length - 1 ? `<span class="sl-fbt__plus-small">+</span>` : ""}
+            </div>
+          `;
+        }).join("")}
+      </div>
+
+      <button class="sl-fbt__cta sl-fbt__cta--classic" type="button" data-role="cta">${escapeHtml(c.ctaLabel)}</button>
+
+      <div class="sl-fbt__classic-list" data-role="classic-list"></div>
+
+      <div class="sl-fbt__total sl-fbt__total--classic" data-role="total"></div>
+      <p class="sl-fbt__note">Selected items will be added to cart.</p>
+    `;
+
+    const list = el.querySelector("[data-role=classic-list]");
+
+    // Trigger row (outlined, no thumbnail)
+    const tDiv = document.createElement("div");
+    list.appendChild(tDiv);
+    renderClassicRow(tDiv, state.trigger, true);
+
+    // Offer rows (checkbox + name + price, no thumbnail)
+    state.offers.forEach((o, i) => {
+      const d = document.createElement("div");
+      d.style.marginTop = "6px";
+      list.appendChild(d);
+      renderClassicRow(d, o, false, i);
+    });
+
+    renderTotal();
+  }
+
+  function renderClassicRow(el, item, isTrigger, offerIdx) {
+    const s = state.campaign.settings || {};
+    const v = getVariant(item.product, item.selectedVariantId);
+    const canToggle = !isTrigger || s.allowDeselectTrigger;
+    const showQty = s.showQuantityPicker;
+
+    el.innerHTML = `
+      <div class="sl-fbt__row sl-fbt__row--slim ${isTrigger ? "sl-fbt__row--trigger" : ""} ${!item.selected ? "is-unchecked" : ""}">
+        ${canToggle ? `
+          <label class="sl-fbt__check">
+            <input type="checkbox" data-role="row-check" data-trigger="${isTrigger}" data-idx="${offerIdx ?? ""}" ${item.selected ? "checked" : ""} />
+            <span class="sl-fbt__box"></span>
+          </label>` : `<span class="sl-fbt__check-placeholder"></span>`}
+        <div class="sl-fbt__meta">
+          <div class="sl-fbt__name">${escapeHtml(item.product.title)}</div>
+          ${renderVariantSelect(item.product, item.selectedVariantId, isTrigger, offerIdx)}
+        </div>
+        ${showQty ? `
+          <div class="sl-fbt__qty">
+            <button type="button" data-role="qty-dec" data-trigger="${isTrigger}" data-idx="${offerIdx ?? ""}">âˆ’</button>
+            <span>${item.quantity}</span>
+            <button type="button" data-role="qty-inc" data-trigger="${isTrigger}" data-idx="${offerIdx ?? ""}">+</button>
+          </div>` : ""}
+        <div class="sl-fbt__price">${priceHTML(v)}</div>
+      </div>
+    `;
+    wireRow(el);
+  }
 
   function renderRow(el, item, isTrigger, offerIdx) {
     const s = state.campaign.settings || {};
@@ -263,7 +436,7 @@
         </div>
         ${showQty ? `
           <div class="sl-fbt__qty">
-            <button type="button" data-role="qty-dec" data-trigger="${isTrigger}" data-idx="${offerIdx ?? ""}">−</button>
+            <button type="button" data-role="qty-dec" data-trigger="${isTrigger}" data-idx="${offerIdx ?? ""}">âˆ’</button>
             <span>${item.quantity}</span>
             <button type="button" data-role="qty-inc" data-trigger="${isTrigger}" data-idx="${offerIdx ?? ""}">+</button>
           </div>` : ""}
@@ -311,7 +484,7 @@
   function renderVariantSelect(product, selectedId, isTrigger, offerIdx) {
     if (!product.variants || product.variants.length <= 1) return "";
     const opts = product.variants.map((v) =>
-      `<option value="${v.id}" ${v.id === selectedId ? "selected" : ""}>${escapeHtml(v.title)}${v.available ? "" : " — Sold out"}</option>`,
+      `<option value="${v.id}" ${v.id === selectedId ? "selected" : ""}>${escapeHtml(v.title)}${v.available ? "" : " â€” Sold out"}</option>`,
     ).join("");
     return `<select class="sl-fbt__variant" data-role="variant" data-trigger="${isTrigger}" data-idx="${offerIdx ?? ""}">${opts}</select>`;
   }
@@ -324,6 +497,7 @@
 
   function renderTotal() {
     const el = state.mountEl.querySelector("[data-role=total]");
+    if (!el) return;
     const items = buildCartItems();
     const subtotal = items.reduce((s, i) => s + i.price * i.quantity, 0);
     const totalQty = items.reduce((s, i) => s + i.quantity, 0);
@@ -361,79 +535,15 @@
     `;
   }
 
-  // function buildCartItems() {
-  //   const raw = [];
-  //   if (state.trigger.selected) {
-  //     const v = getVariant(state.trigger.product, state.trigger.selectedVariantId);
-  //     if (v) {
-  //       raw.push({
-  //         id: v.id, quantity: state.trigger.quantity,
-  //         price: v.price, title: state.trigger.product.title, available: v.available,
-  //       });
-  //     }
-  //   }
-  //   state.offers.forEach((o) => {
-  //     if (!o.selected) return;
-  //     const v = getVariant(o.product, o.selectedVariantId);
-  //     if (v) {
-  //       raw.push({
-  //         id: v.id, quantity: o.quantity,
-  //         price: v.price, title: o.product.title, available: v.available,
-  //       });
-  //     }
-  //   });
-  //   const map = new Map();
-  //   for (const it of raw) {
-  //     if (map.has(it.id)) map.get(it.id).quantity += it.quantity;
-  //     else map.set(it.id, { ...it });
-  //   }
-  //   return Array.from(map.values());
-  // }
-
-  // async function addBundleToCart() {
-  //   const btn = state.mountEl.querySelector("[data-role=cta]");
-  //   const errEl = state.mountEl.querySelector("[data-role=error]");
-  //   errEl.hidden = true;
-  //   const original = btn.textContent;
-  //   btn.disabled = true;
-  //   btn.textContent = "Adding...";
-
-  //   try {
-  //     const items = buildCartItems();
-  //     if (!items.length) throw new Error("Please select at least one item.");
-  //     const unavail = items.filter((i) => !i.available);
-  //     if (unavail.length) {
-  //       throw new Error(`${unavail.map((u) => `"${u.title}"`).join(", ")} sold out.`);
-  //     }
-
-  //     const res = await fetch(ROUTES.cartAdd, {
-  //       method: "POST",
-  //       headers: {
-  //         "Content-Type": "application/json",
-  //         Accept: "application/json",
-  //         "X-Requested-With": "XMLHttpRequest",
-  //       },
-  //       body: JSON.stringify({
-  //         items: items.map((i) => ({ id: i.id, quantity: i.quantity })),
-  //       }),
-  //     });
-  //     const data = await res.json();
-  //     if (!res.ok) throw new Error(data.description || data.message || `HTTP ${res.status}`);
-
-  //     window.location.href = ROUTES.cart;
-  //   } catch (e) {
-  //     console.error("[selleasy]", e);
-  //     errEl.textContent = e.message || "Could not add the bundle.";
-  //     errEl.hidden = false;
-  //     btn.disabled = false;
-  //     btn.textContent = original;
-  //   }
-  // }
   function buildCartItems() {
     const items = [];
 
     if (state.trigger.selected) {
-      const v = getVariant(state.trigger.product, state.trigger.selectedVariantId);
+      // Always use the live form variant as the source of truth for the trigger
+      const liveForm = document.querySelector("form[action*='/cart/add']");
+      const liveVariantId = liveForm?.querySelector('[name="id"]')?.value;
+      const triggerVariantId = liveVariantId ? Number(liveVariantId) : state.trigger.selectedVariantId;
+      const v = getVariant(state.trigger.product, triggerVariantId);
       if (v) {
         items.push({
           id: v.id,
@@ -459,8 +569,6 @@
       }
     });
 
-    // Note: NO deduplication. Each bundle item is a distinct cart line
-    // because of the _bundle_id property.
     return items;
   }
 
@@ -480,10 +588,17 @@
         throw new Error(`${unavail.map((u) => `"${u.title}"`).join(", ")} sold out.`);
       }
 
-      const bundleId = `bundle_${state.campaign.id}_${Date.now()}`;
-      const campaignName = state.campaign.title || "Bundle";
+      const variantKey = items.map((i) => i.id).sort((a, b) => a - b).join("-");
+      const bundleId = `bundle_${state.campaign.id}_${variantKey}`;
+      const typeLabel = SL_TYPE_LABELS[state.campaign.type] || "Bundle";
 
-      // Detect which sections the theme uses
+      console.log("[selleasy] Adding bundle to cart", {
+        bundleId,
+        campaignId: state.campaign.id,
+        campaignType: state.campaign.type,
+        items: items.map((i) => ({ id: i.id, title: i.title })),
+      });
+
       const sectionsToRender = [];
       if (document.querySelector("cart-drawer")) {
         sectionsToRender.push("cart-drawer");
@@ -501,12 +616,11 @@
             "_bundle_id": bundleId,
             "_bundle_campaign_id": state.campaign.id,
             "_bundle_role": index === 0 ? "trigger" : "offer",
-            "Bundle": campaignName,
+            [typeLabel]: "",
           },
         })),
       };
 
-      // Ask Shopify to render the sections atomically with the add
       if (sectionsToRender.length) {
         body.sections = sectionsToRender.join(",");
         body.sections_url = window.location.pathname;
@@ -527,7 +641,6 @@
         throw new Error(addData.description || addData.message || `HTTP ${addRes.status}`);
       }
 
-      // addData.sections is a map: { "cart-drawer": "<html>...</html>", "cart-icon-bubble": "..." }
       const opened = await openCartDrawer(addData.sections);
       if (!opened) {
         window.location.href = ROUTES.cart;
@@ -545,10 +658,6 @@
     }
   }
 
-  /**
-   * Open the theme's cart drawer using section HTML returned from /cart/add.js.
-   * Returns true if a drawer was opened, false if no drawer was found.
-   */
   async function openCartDrawer(sections) {
     const cartDrawer = document.querySelector("cart-drawer");
 
@@ -557,27 +666,18 @@
         const parser = new DOMParser();
         const doc = parser.parseFromString(sections["cart-drawer"], "text/html");
 
-        // Shopify returns the full section wrapper. The <cart-drawer> element
-        // is usually nested one level inside that.
         const freshDrawer = doc.querySelector("cart-drawer");
         if (freshDrawer) {
-          // Swap INNER contents of the live element (preserves the custom element
-          // and its class listeners; replaces the empty-state template with items)
           cartDrawer.innerHTML = freshDrawer.innerHTML;
-
-          // Remove the "is-empty" class if Dawn was showing empty state
           cartDrawer.classList.remove("is-empty");
 
-          // Some Dawn forks use <cart-drawer-items> inside; re-trigger its connected logic
           cartDrawer.querySelectorAll("cart-drawer-items, cart-items").forEach((el) => {
-            // Force the custom element to re-run its constructor-bound init
             if (typeof el.connectedCallback === "function") {
               try { el.connectedCallback(); } catch (e) {}
             }
           });
         }
 
-        // Update the cart icon bubble
         if (sections["cart-icon-bubble"]) {
           const bubble = document.getElementById("cart-icon-bubble") ||
                          document.querySelector("[id*='cart-icon-bubble']");
@@ -591,7 +691,6 @@
           }
         }
 
-        // Open the drawer
         if (typeof cartDrawer.open === "function") {
           cartDrawer.open();
         } else {
@@ -604,7 +703,6 @@
       }
     }
 
-    // ── Fallback: dispatch events and try theme APIs ──
     const eventNames = ["cart:refresh", "cart:updated", "cart:added", "cart:open", "cart-drawer:open"];
     eventNames.forEach((name) => {
       document.dispatchEvent(new CustomEvent(name, { bubbles: true }));
@@ -627,5 +725,1059 @@
     }
 
     return false;
+  }
+  // â”€â”€ Product Add-ons â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+  function renderAddon() {
+    const c = state.campaign;
+    const layout = state.layoutType.replace("ADDON_", "").toLowerCase();
+    const hasCta = state.layoutType === "ADDON_LIST" || state.layoutType === "ADDON_GRID";
+    state.mountEl.innerHTML = `
+      <div class="sl-addon sl-addon--${layout}">
+        <div class="sl-fbt__head">
+          <h3 class="sl-fbt__title">${escapeHtml(c.title)}</h3>
+          ${c.subtitle ? `<p class="sl-fbt__subtitle">${escapeHtml(c.subtitle)}</p>` : ""}
+        </div>
+        <div data-role="addon-body"></div>
+        ${hasCta ? `
+          <div class="sl-fbt__error" data-addon-list-error hidden></div>
+          <button class="sl-addon__list-cta" type="button" data-addon-list-cta>Add to cart</button>
+        ` : ""}
+      </div>
+    `;
+    applyAppearance();
+    const body = state.mountEl.querySelector("[data-role=addon-body]");
+    if (state.layoutType === "ADDON_LIST") {
+      renderAddonList(body);
+      state.mountEl.querySelector("[data-addon-list-cta]")
+        ?.addEventListener("click", addAddonBundleFromList);
+    } else if (state.layoutType === "ADDON_CAROUSEL") {
+      renderAddonCarousel(body);
+    } else if (state.layoutType === "ADDON_GRID") {
+      renderAddonGrid(body);
+      state.mountEl.querySelector("[data-addon-list-cta]")
+        ?.addEventListener("click", addAddonBundleFromList);
+    }
+  }
+
+  function renderAddonList(el) {
+    const d = state.campaign.discount;
+    const discountPct = d?.type === "PERCENTAGE" && d.value ? d.value : 0;
+
+    el.innerHTML = state.offers.map((item, i) => {
+      const v = getVariant(item.product, item.selectedVariantId);
+      const img = item.product.featured_image || item.product.images?.[0];
+      const originalPrice = v?.price || 0;
+      const discountedPrice = discountPct > 0 ? Math.round(originalPrice * (1 - discountPct / 100)) : null;
+
+      return `
+        <div class="sl-addon__item ${item.selected ? "is-checked" : ""}">
+          <label class="sl-fbt__check" style="flex-shrink:0">
+            <input type="checkbox" data-addon-check data-idx="${i}" ${item.selected ? "checked" : ""} />
+            <span class="sl-fbt__box"></span>
+          </label>
+          ${img ? `<img class="sl-addon__img" src="${img}" alt="" />` : `<div class="sl-addon__img sl-addon__img--ph"></div>`}
+          <div class="sl-addon__meta">
+            <div class="sl-fbt__name">${escapeHtml(item.product.title)}</div>
+            ${renderVariantSelect(item.product, item.selectedVariantId, false, i)}
+          </div>
+          <div class="sl-addon__right">
+            ${discountedPrice !== null ? `
+              <div class="sl-addon__discount-row">
+                <span class="sl-addon__pct-badge">-${discountPct}%</span>
+                <span class="sl-fbt__compare">${money(originalPrice, state.currency)}</span>
+              </div>
+              <span class="sl-addon__price-main">${money(discountedPrice, state.currency)}</span>
+            ` : `<span class="sl-addon__price-main">${money(originalPrice, state.currency)}</span>`}
+          </div>
+        </div>
+      `;
+    }).join("");
+    wireAddonCheckboxes(el);
+  }
+
+  async function addAddonBundleFromList() {
+    const btn = state.mountEl.querySelector("[data-addon-list-cta]");
+    const errEl = state.mountEl.querySelector("[data-addon-list-error]");
+    if (!btn || !errEl) return;
+    const checked = state.offers.filter((o) => o.selected);
+    if (!checked.length) {
+      errEl.textContent = "Please select at least one item.";
+      errEl.hidden = false;
+      return;
+    }
+    errEl.hidden = true;
+    const original = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Addingâ€¦";
+
+    try {
+      const form = document.querySelector("form[action*='/cart/add']");
+      const variantInput = form?.querySelector('[name="id"]');
+      const qtyInput = form?.querySelector('[name="quantity"]');
+      const variantId = variantInput?.value ? Number(variantInput.value) : state.trigger?.selectedVariantId;
+      const qty = qtyInput?.value ? Number(qtyInput.value) : 1;
+
+      const addonItems = checked
+        .map((o) => ({ id: getVariant(o.product, o.selectedVariantId)?.id, quantity: 1 }))
+        .filter((i) => i.id);
+
+      const items = variantId
+        ? [{ id: variantId, quantity: qty }, ...addonItems]
+        : addonItems;
+
+      const sectionsToRender = [];
+      if (document.querySelector("cart-drawer")) sectionsToRender.push("cart-drawer");
+      if (document.getElementById("cart-icon-bubble") || document.querySelector("[id*='cart-icon-bubble']")) sectionsToRender.push("cart-icon-bubble");
+
+      const body = { items };
+      if (sectionsToRender.length) {
+        body.sections = sectionsToRender.join(",");
+        body.sections_url = window.location.pathname;
+      }
+
+      const res = await fetch(ROUTES.cartAdd, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json", "X-Requested-With": "XMLHttpRequest" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.description || data.message || `HTTP ${res.status}`);
+
+      btn.textContent = "Added!";
+      setTimeout(() => { btn.disabled = false; btn.textContent = original; }, 1500);
+      const opened = await openCartDrawer(data.sections);
+      if (!opened) window.location.href = ROUTES.cart;
+    } catch (e) {
+      console.error("[selleasy addon list]", e);
+      errEl.textContent = e.message || "Could not add to cart.";
+      errEl.hidden = false;
+      btn.disabled = false;
+      btn.textContent = original;
+    }
+  }
+
+  function addonCardHTML(item, i) {
+    const v = getVariant(item.product, item.selectedVariantId);
+    const img = item.product.featured_image || item.product.images?.[0];
+    const d = state.campaign.discount;
+    const discountPct = d?.type === "PERCENTAGE" && d.value ? d.value : 0;
+    const originalPrice = v?.price || 0;
+    const discountedPrice = discountPct > 0 ? Math.round(originalPrice * (1 - discountPct / 100)) : null;
+
+    return `
+      <div class="sl-addon__card ${item.selected ? "is-checked" : ""}">
+        <div class="sl-addon__card-img-wrap">
+          ${img ? `<img class="sl-addon__card-img" src="${img}" alt="" />` : `<div class="sl-addon__card-img sl-addon__img--ph"></div>`}
+          <label class="sl-addon__card-check sl-fbt__check">
+            <input type="checkbox" data-addon-check data-idx="${i}" ${item.selected ? "checked" : ""} />
+            <span class="sl-fbt__box"></span>
+          </label>
+        </div>
+        <div class="sl-addon__card-name">${escapeHtml(item.product.title)}</div>
+        <div class="sl-addon__card-price">
+          ${discountedPrice !== null ? `
+            <span class="sl-addon__price-main">${money(discountedPrice, state.currency)}</span>
+            <span class="sl-fbt__compare">${money(originalPrice, state.currency)}</span>
+            <span class="sl-addon__pct-badge">-${discountPct}%</span>
+          ` : `<span class="sl-addon__price-main">${money(originalPrice, state.currency)}</span>`}
+        </div>
+        ${renderVariantSelect(item.product, item.selectedVariantId, false, i)}
+      </div>
+    `;
+  }
+
+  function renderAddonCarousel(el) {
+    el.innerHTML = `
+      <div class="sl-addon__carousel">
+        <button class="sl-addon__nav" type="button" data-carousel-prev>&#8249;</button>
+        <div class="sl-addon__track-wrap">
+          <div class="sl-addon__track" data-carousel-track>
+            ${state.offers.map((item, i) => addonCardHTML(item, i)).join("")}
+          </div>
+        </div>
+        <button class="sl-addon__nav" type="button" data-carousel-next>&#8250;</button>
+      </div>
+      <div class="sl-addon__dots" data-carousel-dots></div>
+    `;
+    wireAddonCheckboxes(el);
+    wireCarousel(el);
+  }
+
+  function renderAddonGrid(el) {
+    el.innerHTML = `
+      <div class="sl-addon__grid">
+        ${state.offers.map((item, i) => addonCardHTML(item, i)).join("")}
+      </div>
+    `;
+    wireAddonCheckboxes(el);
+  }
+
+  function wireAddonCheckboxes(el) {
+    el.querySelectorAll("[data-addon-check]").forEach((cb) => {
+      cb.addEventListener("change", (e) => {
+        const idx = Number(e.target.dataset.idx);
+        state.offers[idx].selected = e.target.checked;
+        e.target.closest(".sl-addon__card")?.classList.toggle("is-checked", e.target.checked);
+      });
+    });
+    el.querySelectorAll("select[data-role=variant]").forEach((sel) => {
+      sel.addEventListener("change", (e) => {
+        const idx = e.target.dataset.idx === "" ? null : Number(e.target.dataset.idx);
+        if (idx !== null) state.offers[idx].selectedVariantId = Number(e.target.value);
+        renderAddon();
+      });
+    });
+  }
+
+  function wireAddonItems(el) {
+    el.querySelectorAll("[data-addon-idx]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const idx = Number(btn.dataset.addonIdx);
+        const item = state.offers[idx];
+        if (!item) return;
+        const v = getVariant(item.product, item.selectedVariantId);
+        if (!v || !v.available) return;
+
+        const original = btn.textContent.trim();
+        btn.disabled = true;
+        btn.textContent = "Addingâ€¦";
+
+        try {
+          const sectionsToRender = [];
+          if (document.querySelector("cart-drawer")) sectionsToRender.push("cart-drawer");
+          if (document.getElementById("cart-icon-bubble") || document.querySelector("[id*='cart-icon-bubble']")) sectionsToRender.push("cart-icon-bubble");
+
+          const body = { items: [{ id: v.id, quantity: 1 }] };
+          if (sectionsToRender.length) {
+            body.sections = sectionsToRender.join(",");
+            body.sections_url = window.location.pathname;
+          }
+
+          const res = await fetch(ROUTES.cartAdd, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json", "X-Requested-With": "XMLHttpRequest" },
+            body: JSON.stringify(body),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.description || data.message || `HTTP ${res.status}`);
+
+          btn.textContent = "Added!";
+          setTimeout(() => { btn.disabled = false; btn.textContent = original; }, 1500);
+          await openCartDrawer(data.sections);
+        } catch (e) {
+          console.error("[selleasy addon]", e);
+          btn.disabled = false;
+          btn.textContent = original;
+        }
+      });
+    });
+
+    el.querySelectorAll("select[data-role=variant]").forEach((sel) => {
+      sel.addEventListener("change", (e) => {
+        const idx = e.target.dataset.idx === "" ? null : Number(e.target.dataset.idx);
+        if (idx !== null) state.offers[idx].selectedVariantId = Number(e.target.value);
+        renderAddon();
+      });
+    });
+  }
+
+  function wireCarousel(el) {
+    const track = el.querySelector("[data-carousel-track]");
+    const prevBtn = el.querySelector("[data-carousel-prev]");
+    const nextBtn = el.querySelector("[data-carousel-next]");
+    const dotsEl = el.querySelector("[data-carousel-dots]");
+    if (!track || !prevBtn || !nextBtn) return;
+
+    let idx = 0;
+    const cards = track.querySelectorAll(".sl-addon__card");
+    const visible = Math.min(3, cards.length);
+    const totalPages = Math.max(1, cards.length - visible + 1);
+
+    if (dotsEl && totalPages > 1) {
+      dotsEl.innerHTML = Array.from({ length: totalPages }, (_, i) =>
+        `<span class="sl-addon__dot${i === 0 ? " is-active" : ""}"></span>`
+      ).join("");
+    }
+
+    function update() {
+      const w = track.parentElement.offsetWidth / visible;
+      track.style.transform = `translateX(-${idx * w}px)`;
+      prevBtn.style.opacity = idx === 0 ? "0.3" : "1";
+      nextBtn.style.opacity = idx >= cards.length - visible ? "0.3" : "1";
+      dotsEl?.querySelectorAll(".sl-addon__dot").forEach((d, i) => d.classList.toggle("is-active", i === idx));
+    }
+
+    prevBtn.addEventListener("click", () => { if (idx > 0) { idx--; update(); } });
+    nextBtn.addEventListener("click", () => { if (idx < cards.length - visible) { idx++; update(); } });
+    update();
+  }
+
+  // â”€â”€ Addon ATC interception (carousel / grid) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+  function interceptMainAtcForAddon() {
+    function tryIntercept(form) {
+      const checked = state.offers.filter((o) => o.selected);
+      if (!checked.length) return false;
+      addAddonBundle(form);
+      return true;
+    }
+
+    document.addEventListener("submit", (e) => {
+      const form = e.target;
+      if (!form?.matches?.("form[action*='/cart/add']")) return;
+      if (tryIntercept(form)) { e.preventDefault(); e.stopImmediatePropagation(); }
+    }, true);
+
+    document.addEventListener("click", (e) => {
+      const btn = e.target.closest('button[name="add"], button[data-add-to-cart], .product-form__submit, [data-product-form] button[type="submit"]');
+      if (!btn) return;
+      const form = btn.closest("form[action*='/cart/add']");
+      if (!form) return;
+      if (tryIntercept(form)) { e.preventDefault(); e.stopImmediatePropagation(); }
+    }, true);
+  }
+
+  async function addAddonBundle(form) {
+    const variantInput = form.querySelector('[name="id"]');
+    const qtyInput = form.querySelector('[name="quantity"]');
+    const variantId = variantInput?.value ? Number(variantInput.value) : state.trigger?.selectedVariantId;
+    const qty = qtyInput?.value ? Number(qtyInput.value) : 1;
+    if (!variantId) { form.submit(); return; }
+
+    const addonItems = state.offers
+      .filter((o) => o.selected)
+      .map((o) => ({ id: getVariant(o.product, o.selectedVariantId)?.id, quantity: 1 }))
+      .filter((i) => i.id);
+
+    try {
+      const sectionsToRender = [];
+      if (document.querySelector("cart-drawer")) sectionsToRender.push("cart-drawer");
+      if (document.getElementById("cart-icon-bubble") || document.querySelector("[id*='cart-icon-bubble']")) sectionsToRender.push("cart-icon-bubble");
+
+      const body = { items: [{ id: variantId, quantity: qty }, ...addonItems] };
+      if (sectionsToRender.length) {
+        body.sections = sectionsToRender.join(",");
+        body.sections_url = window.location.pathname;
+      }
+
+      const res = await fetch(ROUTES.cartAdd, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json", "X-Requested-With": "XMLHttpRequest" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.description || data.message);
+      const opened = await openCartDrawer(data.sections);
+      if (!opened) window.location.href = ROUTES.cart;
+    } catch (e) {
+      console.error("[selleasy addon]", e);
+      window.location.href = ROUTES.cart;
+    }
+  }
+
+  // â”€â”€ ATC Popup â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+  function mountPopupOverlay() {
+    const overlay = document.createElement("div");
+    overlay.className = "sl-popup-overlay";
+    overlay.setAttribute("hidden", "");
+    document.body.appendChild(overlay);
+    popupState.overlayEl = overlay;
+  }
+
+  function captureFromForm(form) {
+    const variantInput = form.querySelector('[name="id"]');
+    const qtyInput = form.querySelector('[name="quantity"]');
+    popupState.capturedVariantId = variantInput?.value ? Number(variantInput.value) : (popupState.trigger?.selectedVariantId || null);
+    popupState.capturedQuantity = qtyInput?.value ? Number(qtyInput.value) : 1;
+  }
+
+  function interceptAtcButton() {
+    // Capture form submits (standard themes)
+    document.addEventListener("submit", (e) => {
+      const form = e.target;
+      if (!form?.matches?.("form[action*='/cart/add']")) return;
+      if (!popupState.campaign || !popupState.overlayEl) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      captureFromForm(form);
+      showPopup();
+    }, true);
+
+    // Capture button clicks (Dawn-style themes with type="button" or JS-driven ATC)
+    document.addEventListener("click", (e) => {
+      if (!popupState.campaign || !popupState.overlayEl) return;
+      const btn = e.target.closest(
+        'button[name="add"], button[data-add-to-cart], .product-form__submit, [data-product-form] button[type="submit"]'
+      );
+      if (!btn) return;
+      const form = btn.closest("form[action*='/cart/add']");
+      if (!form) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      captureFromForm(form);
+      showPopup();
+    }, true);
+  }
+
+  function showPopup() {
+    if (!popupState.overlayEl || !popupState.campaign) return;
+    if (!popupState.offersReady) {
+      // Offers still loading â€” show a spinner and reveal once ready
+      const a = popupState.campaign.appearance || {};
+      popupState.overlayEl.innerHTML = `
+        <div class="sl-popup" style="--sl-accent:${a.accentColor || "#000"};--sl-radius:${a.borderRadius || 8}px">
+          <div class="sl-popup__head">
+            <h3 class="sl-popup__title">${escapeHtml(popupState.campaign.title)}</h3>
+            <button class="sl-popup__close" type="button" aria-label="Close">&times;</button>
+          </div>
+          <div style="padding:32px;text-align:center;color:#888;font-size:13px">Loading offersâ€¦</div>
+        </div>
+      `;
+      popupState.overlayEl.querySelector(".sl-popup__close").addEventListener("click", hidePopup);
+      popupState.overlayEl.addEventListener("click", (e) => { if (e.target === popupState.overlayEl) hidePopup(); });
+      popupState.overlayEl.removeAttribute("hidden");
+      document.body.style.overflow = "hidden";
+      popupState.showOnReady = true;
+      return;
+    }
+    renderPopup();
+    popupState.overlayEl.removeAttribute("hidden");
+    document.body.style.overflow = "hidden";
+  }
+
+  function hidePopup() {
+    if (!popupState.overlayEl) return;
+    popupState.overlayEl.setAttribute("hidden", "");
+    document.body.style.overflow = "";
+  }
+
+  function renderPopup() {
+    const c = popupState.campaign;
+    const a = c.appearance || {};
+    const d = c.discount;
+    const currency = window.Shopify?.currency?.active || state.currency || "USD";
+
+    const allItems = [
+      { ...popupState.trigger, isTrigger: true },
+      ...popupState.offers.map((o) => ({ ...o, isTrigger: false })),
+    ];
+
+    const itemsHTML = allItems.map((item, i) => {
+      const v = getVariant(item.product, item.selectedVariantId);
+      const img = item.product.featured_image || item.product.images?.[0];
+      const offerIdx = item.isTrigger ? null : i - 1;
+      return `
+        <div class="sl-fbt__row ${item.isTrigger ? "sl-fbt__row--trigger" : ""} ${!item.selected && !item.isTrigger ? "is-unchecked" : ""}">
+          ${!item.isTrigger ? `
+            <label class="sl-fbt__check">
+              <input type="checkbox" data-popup-check data-idx="${offerIdx}" ${item.selected ? "checked" : ""} />
+              <span class="sl-fbt__box"></span>
+            </label>` : `<span class="sl-fbt__check-placeholder"></span>`}
+          ${img ? `<img class="sl-fbt__img" src="${img}" alt="" />` : `<div class="sl-fbt__img sl-fbt__img--ph"></div>`}
+          <div class="sl-fbt__meta">
+            <div class="sl-fbt__name">${escapeHtml(item.product.title)}</div>
+            ${renderVariantSelect(item.product, item.selectedVariantId, item.isTrigger, offerIdx)}
+          </div>
+          <div class="sl-fbt__price">${priceHTML(v)}</div>
+        </div>
+      `;
+    }).join("");
+
+    // Tier tabs
+    const tierTabsHTML = d?.type === "TIERED" && d.tiers?.length ? `
+      <div class="sl-fbt__tiers">
+        ${d.tiers.map((t, i) => `
+          <button class="sl-fbt__tier ${i === popupState.currentTierIdx ? "is-active" : ""}" data-popup-tier="${i}" type="button">
+            ${escapeHtml(t.label || `Buy ${t.minItems}, get ${t.value}${t.valueType === "PERCENTAGE" ? "%" : ""}`)}
+          </button>
+        `).join("")}
+      </div>
+    ` : "";
+
+    // Discount-aware total
+    const selectedItems = allItems.filter((item) => item.selected || item.isTrigger);
+    const subtotal = selectedItems.reduce((s, item) => {
+      const v = getVariant(item.product, item.selectedVariantId);
+      return s + (v ? v.price * item.quantity : 0);
+    }, 0);
+    const totalQty = selectedItems.reduce((s, item) => s + item.quantity, 0);
+
+    let discountAmt = 0;
+    let discountLabel = "";
+    if (d && d.type !== "NONE") {
+      let tier = null;
+      if (d.type === "TIERED") {
+        tier = [...(d.tiers || [])].filter((t) => totalQty >= t.minItems).sort((a, b) => b.minItems - a.minItems)[0];
+      } else if (d.value) {
+        tier = { value: d.value, valueType: d.type };
+      }
+      if (tier) {
+        if (tier.valueType === "PERCENTAGE") {
+          discountAmt = Math.round(subtotal * (tier.value / 100));
+          discountLabel = `-${tier.value}%`;
+        } else {
+          discountAmt = Math.round(tier.value * 100);
+          discountLabel = `-${money(discountAmt, currency)}`;
+        }
+      }
+    }
+    const total = Math.max(0, subtotal - discountAmt);
+
+    popupState.overlayEl.innerHTML = `
+      <div class="sl-popup" style="--sl-accent:${a.accentColor || "#000"};--sl-text:${a.textColor || "#202020"};--sl-radius:${a.borderRadius || 8}px;font-family:${a.fontFamily || "inherit"}">
+        <div class="sl-popup__head">
+          <h3 class="sl-popup__title">${escapeHtml(c.title)}</h3>
+          <button class="sl-popup__close" type="button" aria-label="Close">&times;</button>
+        </div>
+        ${c.subtitle ? `<p class="sl-fbt__subtitle" style="margin:0 0 12px">${escapeHtml(c.subtitle)}</p>` : ""}
+        ${tierTabsHTML}
+        <div class="sl-popup__items">${itemsHTML}</div>
+        <div class="sl-fbt__total" style="margin-top:12px;padding-top:12px;border-top:1px solid #ececec">
+          <div class="sl-fbt__total-row">
+            <span class="sl-fbt__total-label">Total</span>
+            <span>
+              ${discountAmt > 0 ? `<span class="sl-fbt__compare">${money(subtotal, currency)}</span> <span class="sl-fbt__discount-tag">${discountLabel}</span>` : ""}
+              <span class="sl-fbt__total-val">${money(total, currency)}</span>
+            </span>
+          </div>
+        </div>
+        <p class="sl-fbt__note">Selected items will be added to cart.</p>
+        <div class="sl-fbt__error" data-popup-error hidden></div>
+        <button class="sl-popup__cta" type="button" data-popup-cta>${escapeHtml(c.ctaLabel)}</button>
+        <button class="sl-popup__skip" type="button" data-popup-skip>
+          No thanks, just add ${escapeHtml(popupState.trigger?.product?.title || "item")} to cart
+        </button>
+      </div>
+    `;
+
+    popupState.overlayEl.querySelector(".sl-popup__close").addEventListener("click", hidePopup);
+    popupState.overlayEl.addEventListener("click", (e) => {
+      if (e.target === popupState.overlayEl) hidePopup();
+    });
+    popupState.overlayEl.querySelector("[data-popup-cta]").addEventListener("click", addPopupBundleToCart);
+    popupState.overlayEl.querySelector("[data-popup-skip]").addEventListener("click", skipPopup);
+
+    popupState.overlayEl.querySelectorAll("[data-popup-tier]").forEach((b) => {
+      b.addEventListener("click", () => {
+        popupState.currentTierIdx = Number(b.dataset.popupTier);
+        renderPopup();
+        popupState.overlayEl.removeAttribute("hidden");
+      });
+    });
+
+    popupState.overlayEl.querySelectorAll("[data-popup-check]").forEach((cb) => {
+      cb.addEventListener("change", (e) => {
+        const idx = Number(e.target.dataset.idx);
+        popupState.offers[idx].selected = e.target.checked;
+        renderPopup();
+        popupState.overlayEl.removeAttribute("hidden");
+      });
+    });
+
+    popupState.overlayEl.querySelectorAll("select[data-role=variant]").forEach((sel) => {
+      sel.addEventListener("change", (e) => {
+        const isT = e.target.dataset.trigger === "true";
+        const idx = e.target.dataset.idx === "" ? null : Number(e.target.dataset.idx);
+        const id = Number(e.target.value);
+        if (isT) popupState.trigger.selectedVariantId = id;
+        else popupState.offers[idx].selectedVariantId = id;
+        renderPopup();
+        popupState.overlayEl.removeAttribute("hidden");
+      });
+    });
+  }
+
+  async function addPopupBundleToCart() {
+    const btn = popupState.overlayEl?.querySelector("[data-popup-cta]");
+    const errEl = popupState.overlayEl?.querySelector("[data-popup-error]");
+    if (!btn || !errEl) return;
+    errEl.hidden = true;
+    const original = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Adding...";
+
+    try {
+      const tv = getVariant(popupState.trigger.product, popupState.trigger.selectedVariantId);
+      const cartItems = [];
+      if (tv) cartItems.push({ id: tv.id, quantity: popupState.capturedQuantity || 1, available: tv.available, title: popupState.trigger.product.title });
+      popupState.offers.filter((o) => o.selected).forEach((o) => {
+        const v = getVariant(o.product, o.selectedVariantId);
+        if (v) cartItems.push({ id: v.id, quantity: o.quantity, available: v.available, title: o.product.title });
+      });
+
+      if (!cartItems.length) throw new Error("Please select at least one item.");
+      const unavail = cartItems.filter((i) => !i.available);
+      if (unavail.length) throw new Error(`${unavail.map((u) => `"${u.title}"`).join(", ")} sold out.`);
+
+      const variantKey = cartItems.map((i) => i.id).sort((a, b) => a - b).join("-");
+      const bundleId = `bundle_${popupState.campaign.id}_${variantKey}`;
+      const popupTypeLabel = SL_TYPE_LABELS[popupState.campaign.type] || "Bundle";
+      const sectionsToRender = [];
+      if (document.querySelector("cart-drawer")) sectionsToRender.push("cart-drawer");
+      if (document.getElementById("cart-icon-bubble") || document.querySelector("[id*='cart-icon-bubble']")) sectionsToRender.push("cart-icon-bubble");
+
+      const body = {
+        items: cartItems.map((item, index) => ({
+          id: item.id,
+          quantity: item.quantity,
+          properties: {
+            "_bundle_id": bundleId,
+            "_bundle_campaign_id": popupState.campaign.id,
+            "_bundle_role": index === 0 ? "trigger" : "offer",
+            [popupTypeLabel]: "",
+          },
+        })),
+      };
+      if (sectionsToRender.length) {
+        body.sections = sectionsToRender.join(",");
+        body.sections_url = window.location.pathname;
+      }
+
+      const addRes = await fetch(ROUTES.cartAdd, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json", "X-Requested-With": "XMLHttpRequest" },
+        body: JSON.stringify(body),
+      });
+      const addData = await addRes.json();
+      if (!addRes.ok) throw new Error(addData.description || addData.message || `HTTP ${addRes.status}`);
+
+      hidePopup();
+      const opened = await openCartDrawer(addData.sections);
+      if (!opened) window.location.href = ROUTES.cart;
+    } catch (e) {
+      console.error("[selleasy popup]", e);
+      errEl.textContent = e.message || "Could not add the bundle.";
+      errEl.hidden = false;
+      btn.disabled = false;
+      btn.textContent = original;
+    }
+  }
+
+  async function skipPopup() {
+    hidePopup();
+    const variantId = popupState.capturedVariantId || popupState.trigger?.selectedVariantId;
+    const quantity = popupState.capturedQuantity || 1;
+    if (!variantId) return;
+
+    try {
+      const sectionsToRender = [];
+      if (document.querySelector("cart-drawer")) sectionsToRender.push("cart-drawer");
+      if (document.getElementById("cart-icon-bubble") || document.querySelector("[id*='cart-icon-bubble']")) sectionsToRender.push("cart-icon-bubble");
+
+      const body = { items: [{ id: variantId, quantity }] };
+      if (sectionsToRender.length) {
+        body.sections = sectionsToRender.join(",");
+        body.sections_url = window.location.pathname;
+      }
+
+      const res = await fetch(ROUTES.cartAdd, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json", "X-Requested-With": "XMLHttpRequest" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.description || data.message);
+      const opened = await openCartDrawer(data.sections);
+      if (!opened) window.location.href = ROUTES.cart;
+    } catch (e) {
+      console.error("[selleasy skip]", e);
+      window.location.href = ROUTES.cart;
+    }
+  }
+
+})();
+
+// â”€â”€
+// ── Cart Drawer Upsell ────────────────────────────────────────────────────
+(function () {
+  "use strict";
+  if (!document.querySelector("[data-selleasy-cart-upsell]")) return;
+  if (window.__selleasyCartInited) return;
+  window.__selleasyCartInited = true;
+
+  let busy = false; // one render at a time — no timers racing
+
+  // ── Tiny helpers ────────────────────────────────────────────────────────
+  const fmt = (cents, cur) =>
+    new Intl.NumberFormat(document.documentElement.lang || "en", {
+      style: "currency", currency: cur || "USD",
+    }).format((cents || 0) / 100);
+
+  const esc = (s) =>
+    String(s || "").replace(/[&<>"']/g, (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
+    );
+
+  // ── DOM helpers ─────────────────────────────────────────────────────────
+  const getDrawer = () =>
+    document.querySelector("cart-drawer") ||
+    document.querySelector(".cart-drawer") ||
+    document.querySelector("#CartDrawer");
+
+  // Horizon's visible drawer content lives inside a nested <dialog>; the outer
+  // <cart-drawer-component> wrapper itself isn't part of the rendered drawer.
+  const getDialogOrSelf = (d) =>
+    d.tagName === "DIALOG" ? d : d.querySelector("dialog") || d;
+
+  const getFooter = (d) => {
+    const scope = getDialogOrSelf(d);
+    return (
+      scope.querySelector(".drawer__footer") ||
+      scope.querySelector(".cart__footer") ||
+      scope.querySelector("[class*='subtotal']")
+    );
+  };
+
+  const isOpen = (d) => {
+    if (d.classList.contains("active") || d.classList.contains("is-open")) return true;
+    if (d.getAttribute("aria-hidden") === "false") return true;
+    // Horizon theme: <cart-drawer-component><dialog open> — state lives on the inner <dialog>
+    var dialog = d.tagName === "DIALOG" ? d : d.querySelector("dialog");
+    return !!(dialog && dialog.open);
+  };
+
+  const getWidget = () => document.querySelector("[data-sl-cu]");
+
+  // ── Render ───────────────────────────────────────────────────────────────
+  // forceExclude: Set of product ID strings to filter out even if /cart.js is stale
+  async function render(forceExclude) {
+    if (busy) return;
+    busy = true;
+    try {
+      const d = getDrawer();
+      if (!d || !isOpen(d)) return;
+
+      // Timestamp busts Shopify's Fastly CDN cache on /cart.js
+      const cart = await fetch("/cart.js?_=" + Date.now()).then((r) => r.json());
+      if (!cart.items || !cart.items.length) { removeWidget(); return; }
+
+      // Build three filter sets — any one match excludes the offer
+      const byId    = new Set(cart.items.map((i) => String(i.product_id)));
+      const byVar   = new Set(cart.items.map((i) => String(i.variant_id)));
+      const byTitle = new Set(cart.items.map((i) => (i.product_title || i.title || "").toLowerCase().trim()));
+      // Merge caller-supplied IDs (guards against CDN-stale cart response)
+      if (forceExclude) forceExclude.forEach((id) => byId.add(id));
+
+      // Find campaign — iterate every cart item so newest-first ordering doesn't skip it
+      let campaign = null;
+      for (var ci = 0; ci < cart.items.length; ci++) {
+        try {
+          var r = await fetch(
+            "/apps/selleasy/campaigns?productId=" + cart.items[ci].product_id + "&placement=CART_DRAWER",
+            { credentials: "same-origin" }
+          );
+          var d2 = await r.json();
+          if (d2.campaigns && d2.campaigns[0]) { campaign = d2.campaigns[0]; break; }
+        } catch (e) {}
+      }
+      if (!campaign) { removeWidget(); return; }
+
+      const cur = (window.Shopify && window.Shopify.currency && window.Shopify.currency.active) || cart.currency || "USD";
+
+      console.log("[selleasy cart] campaign:", campaign.id, "offer handles:", campaign.offers.map((o) => o.handle));
+
+      // Fetch all offer products in parallel
+      const products = await Promise.all(
+        campaign.offers.map((o) =>
+          fetch("/products/" + o.handle + ".js")
+            .then((r) => r.json())
+            .catch((e) => {
+              console.error("[selleasy cart] failed to fetch product:", o.handle, e);
+              return null;
+            })
+        )
+      );
+
+      console.log("[selleasy cart] fetched products:", products.map((p) => p && { id: p.id, title: p.title }));
+
+      // Filter: exclude anything already in cart (three checks)
+      const offers = products.filter(Boolean).filter((p) => {
+        if (byId.has(String(p.id))) return false;
+        if (p.variants && p.variants[0] && byVar.has(String(p.variants[0].id))) return false;
+        if (byTitle.has((p.title || "").toLowerCase().trim())) return false;
+        return true;
+      });
+
+      console.log("[selleasy cart] offers after filtering:", offers.map((p) => p.title));
+
+      if (!offers.length) { removeWidget(); return; }
+
+      paint(getDrawer(), campaign, offers, cur); // re-query drawer in case DOM changed during awaits
+    } catch (e) {
+      console.error("[selleasy cart] render() failed:", e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function removeWidget() {
+    var w = getWidget();
+    if (w) w.parentNode.removeChild(w);
+  }
+
+  function paint(d, campaign, offers, cur) {
+    if (!d) return;
+
+    var cardsHtml = offers.map((p) => {
+      console.log("[selleasy cart] painting card for product:", p.id, "title:", p.title);
+      var variants = p.variants || [];
+      var multiVariant = variants.length > 1;
+      // Start with first available variant so the button isn't disabled by default
+      var v = variants.find(function(vv) { return vv.available; }) || variants[0];
+      var img = p.featured_image || (p.images && p.images[0]);
+      var compare = v && v.compare_at_price && v.compare_at_price > v.price;
+
+      var varSelectHtml = "";
+      if (multiVariant) {
+        varSelectHtml =
+          '<select class="sl-cu__var" data-pid="' + p.id + '">' +
+          variants.map(function(vv) {
+            return (
+              '<option value="' + vv.id + '"' +
+              ' data-price="' + (vv.price || 0) + '"' +
+              ' data-compare="' + (vv.compare_at_price || 0) + '"' +
+              ' data-avail="' + (vv.available ? "1" : "0") + '"' +
+              (vv.id === (v && v.id) ? " selected" : "") + ">" +
+              esc(vv.title) +
+              (vv.available ? "" : " — Sold out") +
+              "</option>"
+            );
+          }).join("") +
+          "</select>";
+      }
+
+      return (
+        '<div class="sl-cu__card">' +
+        (img ? '<img class="sl-cu__img" src="' + img + '" alt="">' : '<div class="sl-cu__img sl-cu__img--ph"></div>') +
+        '<p class="sl-cu__name">' + esc(p.title) + "</p>" +
+        '<p class="sl-cu__price">' +
+        (compare ? '<s class="sl-cu__compare">' + fmt(v.compare_at_price, cur) + "</s> " : "") +
+        '<span class="sl-cu__cur-price">' + fmt((v && v.price) || 0, cur) + "</span>" +
+        "</p>" +
+        varSelectHtml +
+        '<button class="sl-cu__atc" type="button"' +
+        ' data-vid="' + (v && v.id) + '"' +
+        ' data-pid="' + p.id + '"' +
+        ' data-ptitle="' + esc(p.title) + '"' +
+        (v && !v.available ? " disabled" : "") + ">" +
+        (v && v.available ? "Add to Cart" : "Sold out") +
+        "</button>" +
+        "</div>"
+      );
+    }).join("");
+
+    var inner =
+      '<div class="sl-cu__head"><span class="sl-cu__title">' +
+      esc((campaign.title) || "Frequently bought together") +
+      "</span></div>" +
+      '<div class="sl-cu__scroll">' + cardsHtml + "</div>";
+
+    var w = getWidget();
+    if (w) {
+      // Update in-place — no re-insertion, no flicker
+      w.innerHTML = inner;
+    } else {
+      w = document.createElement("div");
+      w.setAttribute("data-sl-cu", "");
+      w.className = "sl-cart-upsell";
+      w.innerHTML = inner;
+      var f = getFooter(d);
+      if (f && f.parentNode) {
+        f.parentNode.insertBefore(w, f);
+      } else {
+        getDialogOrSelf(d).appendChild(w);
+      }
+    }
+
+    // Wire ATC buttons
+    var btns = w.querySelectorAll(".sl-cu__atc");
+    for (var bi = 0; bi < btns.length; bi++) {
+      btns[bi].addEventListener("click", onATC);
+    }
+
+    // Wire variant selects — update button vid, price, and availability on change
+    var sels = w.querySelectorAll(".sl-cu__var");
+    for (var si = 0; si < sels.length; si++) {
+      sels[si].addEventListener("change", function (e) {
+        var sel = e.target;
+        var card = sel.closest(".sl-cu__card");
+        if (!card) return;
+        var btn = card.querySelector(".sl-cu__atc");
+        var opt = sel.options[sel.selectedIndex];
+        if (!btn || !opt) return;
+
+        var avail = opt.dataset.avail === "1";
+        var price = Number(opt.dataset.price) || 0;
+        var compare2 = Number(opt.dataset.compare) || 0;
+
+        btn.dataset.vid = opt.value;
+        btn.disabled = !avail;
+        btn.textContent = avail ? "Add to Cart" : "Sold out";
+
+        var priceEl = card.querySelector(".sl-cu__cur-price");
+        if (priceEl) priceEl.textContent = fmt(price, cur);
+
+        var compareEl = card.querySelector(".sl-cu__compare");
+        if (compareEl) {
+          if (compare2 && compare2 > price) {
+            compareEl.textContent = fmt(compare2, cur);
+            compareEl.style.display = "";
+          } else {
+            compareEl.style.display = "none";
+          }
+        }
+      });
+    }
+  }
+
+  // ── Add to cart ──────────────────────────────────────────────────────────
+  async function onATC(e) {
+    var btn = e.currentTarget;
+    if (btn.disabled) return;
+    var vid = btn.dataset.vid;
+    var pid = btn.dataset.pid;
+    if (!vid) return;
+
+    btn.disabled = true;
+    btn.classList.add("sl-cu__atc--loading");
+
+    try {
+      var res = await fetch("/cart/add.js", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "X-Requested-With": "XMLHttpRequest",
+        },
+        body: JSON.stringify({
+          items: [{ id: Number(vid), quantity: 1 }],
+          sections: "cart-drawer,cart-icon-bubble",
+          sections_url: window.location.pathname,
+        }),
+      });
+      var data = await res.json();
+      if (!res.ok) throw new Error(data.description || data.message || "Add to cart failed");
+
+      // Update the cart drawer HTML (shows the just-added product in cart items)
+      var d = getDrawer();
+      if (d && data.sections && data.sections["cart-drawer"]) {
+        var tmp = new DOMParser().parseFromString(data.sections["cart-drawer"], "text/html");
+        var fresh = tmp.querySelector("cart-drawer");
+        if (fresh) d.innerHTML = fresh.innerHTML;
+      }
+      // Update cart icon bubble count in the header
+      var bubble = document.getElementById("CartIconBubble");
+      if (bubble && data.sections && data.sections["cart-icon-bubble"]) {
+        var tmp2 = new DOMParser().parseFromString(data.sections["cart-icon-bubble"], "text/html");
+        var fresh2 = tmp2.getElementById("CartIconBubble");
+        if (fresh2) bubble.innerHTML = fresh2.innerHTML;
+      }
+
+      btn.classList.remove("sl-cu__atc--loading");
+      btn.textContent = "Added!";
+
+      // Re-render with force-exclude for this product ID.
+      // Even if /cart.js is CDN-stale and doesn't yet list this product,
+      // forceExclude ensures it is filtered out of the offers.
+      await render(new Set([String(pid)]));
+
+    } catch (e2) {
+      console.error("[selleasy cart]", e2);
+      btn.disabled = false;
+      btn.classList.remove("sl-cu__atc--loading");
+      btn.textContent = "Add to Cart";
+    }
+  }
+
+  // ── Watch the drawer ─────────────────────────────────────────────────────
+  function watch() {
+    var d = getDrawer();
+    if (!d) return;
+
+    var debounce = null;
+    function trigger() {
+      clearTimeout(debounce);
+      debounce = setTimeout(function () { render(); }, 150);
+    }
+
+    // 1. Drawer opens/closes (Dawn toggles "active" class on cart-drawer; Horizon
+    // toggles the "open" attribute on a nested <dialog>, hence subtree: true)
+    new MutationObserver(function () {
+      if (isOpen(d)) trigger();
+    }).observe(d, { attributes: true, subtree: true, attributeFilter: ["class", "aria-hidden", "open"] });
+
+    // 2. Drawer content replaced (Dawn section render destroys our widget)
+    new MutationObserver(function () {
+      if (!isOpen(d)) return;
+      if (busy) return;          // render already running — it will inject when done
+      if (!getWidget()) trigger();
+    }).observe(d, { childList: true, subtree: true });
+
+    // 3. If drawer is already open when script loads
+    if (isOpen(d)) render();
+  }
+
+  watch();
+})();
+
+// ── Bundle badge injector ──────────────────────────────────────────────────
+// Scans the cart (drawer or page) and styles our bundle type labels as badges.
+(function () {
+  "use strict";
+  const BADGE_LABELS = new Set([
+    "FBT List", "FBT Amazon", "FBT Classic", "FBT Popup",
+    "Add-on List", "Add-on Carousel", "Add-on Grid", "Cart Upsell", "Bundle",
+  ]);
+
+  function injectBadges(root) {
+    // Dawn-style: <dl class="..."><dt>Label</dt><dd>value</dd></dl>
+    root.querySelectorAll("dt").forEach((dt) => {
+      const text = dt.textContent.trim();
+      if (!BADGE_LABELS.has(text) || dt.dataset.slBadged) return;
+      dt.dataset.slBadged = "1";
+      const dd = dt.nextElementSibling;
+      // Hide the empty dd (empty value we set)
+      if (dd && dd.tagName === "DD" && !dd.textContent.trim()) {
+        dd.style.display = "none";
+      }
+      // Wrap dt content as badge
+      dt.innerHTML = `<span class="sl-badge">${text}</span>`;
+    });
+
+    // Some themes use <p class="product-option">Label: value</p>
+    root.querySelectorAll(".product-option, [class*='cart-item__property']").forEach((el) => {
+      if (el.dataset.slBadged) return;
+      const raw = el.textContent.trim();
+      const colonIdx = raw.indexOf(":");
+      if (colonIdx === -1) return;
+      const key = raw.slice(0, colonIdx).trim();
+      if (!BADGE_LABELS.has(key)) return;
+      el.dataset.slBadged = "1";
+      el.innerHTML = `<span class="sl-badge">${key}</span>`;
+    });
+  }
+
+  function observe() {
+    const cartAreas = [
+      document.querySelector("cart-drawer"),
+      document.querySelector(".cart-drawer"),
+      document.querySelector("#CartDrawer"),
+      document.querySelector("#cart"),
+      document.querySelector("main"),
+    ].filter(Boolean);
+
+    cartAreas.forEach((area) => {
+      injectBadges(area);
+      new MutationObserver(() => injectBadges(area))
+        .observe(area, { childList: true, subtree: true });
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", observe);
+  } else {
+    observe();
   }
 })();

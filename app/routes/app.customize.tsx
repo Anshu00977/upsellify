@@ -1,339 +1,261 @@
-// FILE: app/routes/app.customize.tsx
-
-import type { ActionFunctionArgs, LoaderFunctionArgs } from "@remix-run/node";
-import { json } from "@remix-run/node";
-import { useActionData, useLoaderData, useSubmit, useNavigate } from "@remix-run/react";
-import { useState } from "react";
-import {
-  Page, Layout, Card, BlockStack, TextField, Text, Banner, InlineStack,
-  Box, RangeSlider, Modal, Button,
-} from "@shopify/polaris";
+import type { LoaderFunctionArgs } from "@remix-run/node";
+import { Page, Card, BlockStack, Text, InlineStack, Button, Box, Select, Badge } from "@shopify/polaris";
 import { TitleBar } from "@shopify/app-bridge-react";
+import { useState } from "react";
 import { authenticate } from "../shopify.server";
-import db from "../db.server";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  const { session } = await authenticate.admin(request);
-  const shop = await db.shop.upsert({
-    where: { shop: session.shop },
-    update: {},
-    create: { shop: session.shop },
-  });
-
-  // ✅ No redirect — everyone can VIEW the full page
-  return { shop, plan: shop.plan ?? "free" };
+  await authenticate.admin(request);
+  return null;
 };
 
-export const action = async ({ request }: ActionFunctionArgs) => {
-  const { session } = await authenticate.admin(request);
-  const form = await request.formData();
-  const data = JSON.parse(String(form.get("payload") || "{}"));
+const SECTIONS = [
+  {
+    label: "Product page",
+    widgets: [
+      { key: "FBT_LIST",       title: "Frequently bought together (List)",    desc: "A pre-selected bundle in list format an alternative to single product purchase" },
+      { key: "FBT_AMAZON",     title: "Frequently bought together (Amazon)",  desc: "A pre-selected bundle in Amazon style an alternative to single product purchase" },
+      { key: "FBT_CLASSIC",    title: "Frequently bought together (Classic)", desc: "A pre-selected bundle in classic style an alternative to single product purchase" },
+      { key: "ADDON_LIST",     title: "Product add-ons (List)",               desc: "Display add-ons in a list format along with the main product" },
+      { key: "ADDON_CAROUSEL", title: "Product add-ons (Carousel)",           desc: "Display add-ons in a carousel format along with the main product" },
+      { key: "ADDON_GRID",     title: "Product add-ons (Grid)",               desc: "Display add-ons in a grid format along with the main product" },
+    ],
+  },
+  {
+    label: "Popups",
+    widgets: [
+      { key: "FBT_ATC_POPUP", title: "Frequently bought together (Popup)", desc: "Shown as a popup when shoppers click Add to cart" },
+    ],
+  },
+  {
+    label: "Cart",
+    widgets: [
+      { key: "CART_UPSELL", title: "Cart drawer upsell", desc: "Show upsell product recommendations inside the cart drawer" },
+    ],
+  },
+];
 
-  // ✅ Server-side plan guard on actual save
-  const shop = await db.shop.findUnique({ where: { shop: session.shop } });
-  if (!shop?.plan || shop.plan === "free") {
-    return json({ ok: false, upgradeRequired: true });
-  }
+const POST_PURCHASE_WIDGETS = [
+  {
+    key: "POST_PURCHASE_UPSELL",
+    title: "Post purchase upsell",
+    desc: "Display up to 3 upsell products after order confirmation and payment.",
+    shopifyPaymentsOnly: true,
+    mockupType: "countdown" as const,
+  },
+  {
+    key: "POST_PURCHASE_DOWNSELL",
+    title: "Post purchase upsell / down-sell",
+    desc: "Display upsell products one by one after order confirmation",
+    shopifyPaymentsOnly: true,
+    mockupType: "countdown" as const,
+  },
+  {
+    key: "THANK_YOU_PAGE_UPSELL",
+    title: "Thank you & order status page upsell",
+    desc: "Upsells on Thank you / Order status page via checkout extensibility",
+    shopifyPaymentsOnly: false,
+    mockupType: "thankyou" as const,
+  },
+];
 
-  await db.shop.update({
-    where: { shop: session.shop },
-    data: {
-      widgetTitle: data.widgetTitle || "Frequently bought together",
-      widgetSubtitle: data.widgetSubtitle || null,
-      widgetCtaLabel: data.widgetCtaLabel || "Add bundle to cart",
-      widgetAccentColor: data.widgetAccentColor || "#000000",
-      widgetTextColor: data.widgetTextColor || "#202020",
-      widgetBorderRadius: Number(data.widgetBorderRadius) || 8,
-      widgetFontFamily: data.widgetFontFamily || "inherit",
-    },
-  });
-  return json({ ok: true, upgradeRequired: false });
-};
+function CountdownMockup() {
+  return (
+    <div style={{ width: "100%", maxWidth: "190px" }}>
+      <div style={{ display: "flex", gap: "6px", marginBottom: "10px", justifyContent: "center" }}>
+        {["0", "4", "3", "8"].map((digit, i) => (
+          <span key={i}>
+            {i === 2 && <span style={{ fontSize: "14px", fontWeight: 700, color: "#71717a", margin: "0 2px" }}>:</span>}
+            <span style={{
+              display: "inline-flex", alignItems: "center", justifyContent: "center",
+              width: "22px", height: "26px", background: "#e4e4e7", borderRadius: "4px",
+              fontSize: "13px", fontWeight: 700, color: "#3f3f46",
+            }}>{digit}</span>
+          </span>
+        ))}
+      </div>
+      <div style={{ display: "flex", gap: "10px", alignItems: "flex-start" }}>
+        <div style={{ width: "56px", height: "56px", background: "#e4e4e7", borderRadius: "6px", flexShrink: 0 }} />
+        <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "5px", paddingTop: "4px" }}>
+          <div style={{ height: "7px", background: "#d4d4d8", borderRadius: "4px", width: "90%" }} />
+          <div style={{ height: "7px", background: "#d4d4d8", borderRadius: "4px", width: "65%" }} />
+          <div style={{ height: "7px", background: "#d4d4d8", borderRadius: "4px", width: "50%" }} />
+        </div>
+      </div>
+      <div style={{ background: "#18181b", color: "white", borderRadius: "4px", padding: "5px 10px", fontSize: "10px", textAlign: "center", marginTop: "10px" }}>
+        Pay now
+      </div>
+      <div style={{ fontSize: "10px", textAlign: "center", color: "#71717a", marginTop: "5px" }}>Decline</div>
+    </div>
+  );
+}
 
-export default function Customize() {
-  const { shop, plan } = useLoaderData<typeof loader>();
-  const actionData = useActionData<typeof action>();
-  const submit = useSubmit();
-  const navigate = useNavigate();
+function ThankYouMockup() {
+  const items = [true, true, false];
+  return (
+    <div style={{ width: "100%", maxWidth: "190px" }}>
+      {items.map((checked, i) => (
+        <div key={i} style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px" }}>
+          <div style={{
+            width: "16px", height: "16px", borderRadius: "3px", flexShrink: 0,
+            background: checked ? "#18181b" : "white",
+            border: checked ? "none" : "2px solid #d4d4d8",
+          }} />
+          <div style={{ width: "34px", height: "34px", background: "#e4e4e7", borderRadius: "4px", flexShrink: 0 }} />
+          <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "4px" }}>
+            <div style={{ height: "6px", background: "#d4d4d8", borderRadius: "4px", width: "80%" }} />
+            <div style={{ height: "6px", background: "#d4d4d8", borderRadius: "4px", width: "55%" }} />
+          </div>
+        </div>
+      ))}
+      <div style={{ background: "#18181b", color: "white", borderRadius: "4px", padding: "6px 10px", fontSize: "10px", textAlign: "center", marginTop: "6px" }}>
+        Checkout 2 items
+      </div>
+    </div>
+  );
+}
 
-  const [title, setTitle] = useState(shop.widgetTitle);
-  const [subtitle, setSubtitle] = useState(shop.widgetSubtitle ?? "");
-  const [cta, setCta] = useState(shop.widgetCtaLabel);
-  const [accent, setAccent] = useState(shop.widgetAccentColor);
-  const [textColor, setTextColor] = useState(shop.widgetTextColor);
-  const [radius, setRadius] = useState(shop.widgetBorderRadius);
-  const [font, setFont] = useState(shop.widgetFontFamily);
+function PostPurchaseCard({
+  title, desc, widgetKey, shopifyPaymentsOnly, mockupType,
+}: {
+  title: string;
+  desc: string;
+  widgetKey: string;
+  shopifyPaymentsOnly: boolean;
+  mockupType: "countdown" | "thankyou";
+}) {
+  return (
+    <Card padding="0">
+      <BlockStack gap="0">
+        <div style={{
+          position: "relative", background: "#f6f6f7",
+          padding: "24px 20px", minHeight: "160px",
+          display: "flex", alignItems: "center", justifyContent: "center",
+          borderRadius: "12px 12px 0 0",
+        }}>
+          {mockupType === "countdown" ? <CountdownMockup /> : <ThankYouMockup />}
+          {shopifyPaymentsOnly && (
+            <div style={{ position: "absolute", top: "10px", right: "10px" }}>
+              <Badge tone="success">Shopify Payments only</Badge>
+            </div>
+          )}
+        </div>
+        <Box padding="400">
+          <BlockStack gap="200">
+            <Text as="h3" variant="headingSm">{title}</Text>
+            <Text as="p" tone="subdued" variant="bodySm">{desc}</Text>
+            <Box paddingBlockStart="200">
+              <InlineStack align="space-between">
+                <Button variant="secondary">Preview</Button>
+                <Button url={`/app/campaigns/new/${widgetKey}`} variant="primary">Create</Button>
+              </InlineStack>
+            </Box>
+          </BlockStack>
+        </Box>
+      </BlockStack>
+    </Card>
+  );
+}
 
-  // ✅ Upgrade modal state
-  const [showUpgradeModal, setShowUpgradeModal] = useState(false);
+function WidgetCard({ title, desc, widgetKey }: { title: string; desc: string; widgetKey: string }) {
+  return (
+    <Card>
+      <BlockStack gap="200">
+        <div style={{ color: "#ea580c", fontWeight: 600, fontSize: "14px", lineHeight: 1.3 }}>{title}</div>
+        <Text as="p" tone="subdued" variant="bodySm">{desc}</Text>
+        <Box paddingBlockStart="100">
+          <InlineStack align="end">
+            <Button url={`/app/widget-config/${widgetKey}`}>Edit widget</Button>
+          </InlineStack>
+        </Box>
+      </BlockStack>
+    </Card>
+  );
+}
 
-  const handleSave = () => {
-    // ✅ Client-side check: show modal immediately for free plan
-    if (plan === "free") {
-      setShowUpgradeModal(true);
-      return;
-    }
+export default function CustomizeHub() {
+  const [filter, setFilter] = useState("all");
 
-    const fd = new FormData();
-    fd.append(
-      "payload",
-      JSON.stringify({
-        widgetTitle: title,
-        widgetSubtitle: subtitle,
-        widgetCtaLabel: cta,
-        widgetAccentColor: accent,
-        widgetTextColor: textColor,
-        widgetBorderRadius: radius,
-        widgetFontFamily: font,
-      }),
-    );
-    submit(fd, { method: "post" });
-  };
+  const filterOptions = [
+    { label: "All widgets", value: "all" },
+    { label: "Product page", value: "Product page" },
+    { label: "Popups", value: "Popups" },
+    { label: "Cart", value: "Cart" },
+    { label: "Post purchase", value: "Post purchase" },
+  ];
 
-  // Also catch server-side upgradeRequired response (safety net)
-  const isModalOpen = showUpgradeModal || actionData?.upgradeRequired === true;
+  const showWidgets = filter === "all" || (filter !== "Post purchase");
+  const showPostPurchase = filter === "all" || filter === "Post purchase";
+
+  const visibleSections = filter === "all" || filter === "Post purchase"
+    ? SECTIONS
+    : SECTIONS.filter((s) => s.label === filter);
+
 
   return (
-    <Page
-      title="Customize widget"
-      primaryAction={{ content: "Save", onAction: handleSave }}
-    >
-      <TitleBar title="Customize widget" />
+    <Page title="Customize">
+      <TitleBar title="Customize" />
+      <BlockStack gap="600">
 
-      {/* ✅ Upgrade popup — only triggers on Save click for free plan */}
-      <Modal
-        open={isModalOpen}
-        onClose={() => setShowUpgradeModal(false)}
-        title="Upgrade to save your customizations"
-        primaryAction={{
-          content: "View Plans →",
-          onAction: () => navigate("/app/plans?reason=customize"),
-        }}
-        secondaryActions={[
-          {
-            content: "Maybe later",
-            onAction: () => setShowUpgradeModal(false),
-          },
-        ]}
-      >
-        <Modal.Section>
-          <BlockStack gap="400">
-            {/* Hero gradient block */}
-            <div
-              style={{
-                background: "linear-gradient(135deg, #1a1f6e, #4f6af0)",
-                borderRadius: "12px",
-                padding: "24px",
-                textAlign: "center",
-              }}
-            >
-              <div style={{ fontSize: "36px", marginBottom: "10px" }}>🎨</div>
-              <div
-                style={{
-                  fontWeight: 700,
-                  fontSize: "17px",
-                  color: "#fff",
-                  marginBottom: "6px",
-                }}
-              >
-                Widget Customization is a Paid Feature
-              </div>
-              <div style={{ fontSize: "13px", color: "rgba(255,255,255,0.8)", lineHeight: 1.5 }}>
-                Upgrade to Basic or Advanced to save your widget's colors, fonts, text, and more.
-              </div>
-            </div>
-
-            {/* Feature list */}
-            <BlockStack gap="200">
-              {[
-                "Custom accent colors & button styling",
-                "Font family & border radius control",
-                "Widget title, subtitle & CTA label",
-                "10 campaigns on Basic, unlimited on Advanced",
-                "7-day free trial — no credit card required",
-              ].map((f) => (
-                <InlineStack key={f} gap="200" blockAlign="center">
-                  <Text as="span" tone="success">✓</Text>
-                  <Text as="span">{f}</Text>
-                </InlineStack>
-              ))}
+        <Card>
+          <InlineStack align="space-between" blockAlign="center">
+            <BlockStack gap="100">
+              <Text as="h3" variant="headingSm">Common settings and customizations</Text>
+              <Text as="p" tone="subdued">Common CSS styling, general settings and more.</Text>
             </BlockStack>
-          </BlockStack>
-        </Modal.Section>
-      </Modal>
+            <Button url="/app/widget-settings">Edit settings</Button>
+          </InlineStack>
+        </Card>
 
-      {/* ✅ Success banner after save */}
-      {actionData?.ok && (
-        <Box paddingBlockEnd="400">
-          <Banner tone="success" title="Saved successfully" />
-        </Box>
-      )}
-
-      {/* ✅ Soft non-blocking hint for free plan users */}
-      {plan === "free" && (
-        <Box paddingBlockEnd="400">
-          <Banner
-            tone="info"
-            title="Free Plan — you can preview changes but need to upgrade to save"
-            action={{ content: "View Plans", url: "/app/plans" }}
-          />
-        </Box>
-      )}
-
-      <Layout>
-        <Layout.Section>
-          <BlockStack gap="400">
-
-            {/* ── Text settings — visible to ALL plans ── */}
-            <Card>
-              <BlockStack gap="300">
-                <Text as="h3" variant="headingSm">Text</Text>
-                <TextField
-                  label="Default title"
-                  value={title}
-                  onChange={setTitle}
-                  autoComplete="off"
+        <BlockStack gap="500">
+          <InlineStack align="space-between" blockAlign="center">
+            <Text as="h2" variant="headingMd">Widgets</Text>
+            <InlineStack gap="200" blockAlign="center">
+              <Text as="span" tone="subdued">Filter widgets by</Text>
+              <div style={{ minWidth: 160 }}>
+                <Select
+                  label=""
+                  labelHidden
+                  options={filterOptions}
+                  value={filter}
+                  onChange={setFilter}
                 />
-                <TextField
-                  label="Default subtitle"
-                  value={subtitle}
-                  onChange={setSubtitle}
-                  helpText="Supports {{discount}} and {{timer}}."
-                  autoComplete="off"
-                />
-                <TextField
-                  label="CTA button label"
-                  value={cta}
-                  onChange={setCta}
-                  autoComplete="off"
-                />
-              </BlockStack>
-            </Card>
+              </div>
+            </InlineStack>
+          </InlineStack>
 
-            {/* ── Appearance settings — visible to ALL plans ── */}
-            <Card>
-              <BlockStack gap="300">
-                <Text as="h3" variant="headingSm">Appearance</Text>
-                <InlineStack gap="300">
-                  <Box minWidth="200px">
-                    <TextField
-                      label="Accent / button color"
-                      value={accent}
-                      onChange={setAccent}
-                      autoComplete="off"
-                    />
-                  </Box>
-                  <Box minWidth="200px">
-                    <TextField
-                      label="Text color"
-                      value={textColor}
-                      onChange={setTextColor}
-                      autoComplete="off"
-                    />
-                  </Box>
-                </InlineStack>
-                <RangeSlider
-                  label="Border radius (px)"
-                  value={radius}
-                  min={0}
-                  max={24}
-                  onChange={(v) => setRadius(Number(v))}
-                />
-                <TextField
-                  label="Font family"
-                  value={font}
-                  onChange={setFont}
-                  helpText="Use 'inherit' to match the theme."
-                  autoComplete="off"
-                />
-              </BlockStack>
-            </Card>
+          {showWidgets && visibleSections.map((section) => (
+            <BlockStack key={section.label} gap="300">
+              <Text as="p" tone="subdued" variant="bodySm">{section.label}</Text>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px" }}>
+                {section.widgets.map((w) => (
+                  <WidgetCard key={w.key} title={w.title} desc={w.desc} widgetKey={w.key} />
+                ))}
+              </div>
+            </BlockStack>
+          ))}
 
-          </BlockStack>
-        </Layout.Section>
-
-        {/* ── Preview — visible to ALL plans ── */}
-        <Layout.Section variant="oneThird">
-          <Card>
+          {showPostPurchase && (
             <BlockStack gap="300">
-              <Text as="h3" variant="headingSm">Preview</Text>
-              <div
-                style={{
-                  border: "1px solid #e3e3e3",
-                  borderRadius: radius,
-                  padding: 16,
-                  fontFamily: font,
-                  color: textColor,
-                  background: "#fff",
-                }}
-              >
-                <div style={{ fontWeight: 700, fontSize: 15 }}>{title}</div>
-                {subtitle && (
-                  <div style={{ fontSize: 12, color: "#707070", marginTop: 2 }}>{subtitle}</div>
-                )}
-                <div
-                  style={{
-                    border: "1px solid #e3e3e3",
-                    borderRadius: radius,
-                    padding: 10,
-                    margin: "10px 0",
-                    fontSize: 13,
-                  }}
-                >
-                  Product A — $25.00
-                </div>
-                <div
-                  style={{
-                    border: "1px solid #e3e3e3",
-                    borderRadius: radius,
-                    padding: 10,
-                    margin: "10px 0",
-                    fontSize: 13,
-                  }}
-                >
-                  Product B — $15.00
-                </div>
-                <button
-                  style={{
-                    width: "100%",
-                    padding: "12px",
-                    background: accent,
-                    color: "#fff",
-                    border: 0,
-                    borderRadius: radius,
-                    fontWeight: 600,
-                    cursor: "pointer",
-                  }}
-                >
-                  {cta}
-                </button>
+              <Text as="p" tone="subdued" variant="bodySm">Post purchase</Text>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "16px" }}>
+                {POST_PURCHASE_WIDGETS.map((w) => (
+                  <PostPurchaseCard
+                    key={w.key}
+                    title={w.title}
+                    desc={w.desc}
+                    widgetKey={w.key}
+                    shopifyPaymentsOnly={w.shopifyPaymentsOnly}
+                    mockupType={w.mockupType}
+                  />
+                ))}
               </div>
-
-              {/* ✅ Upgrade nudge button inside preview — only for free plan */}
-              {plan === "free" && (
-                <Box paddingBlockStart="300">
-                  <button
-                    onClick={() => setShowUpgradeModal(true)}
-                    style={{
-                      width: "100%",
-                      padding: "11px",
-                      background: "linear-gradient(135deg, #1a1f6e, #4f6af0)",
-                      color: "#fff",
-                      border: "none",
-                      borderRadius: "8px",
-                      fontWeight: 700,
-                      fontSize: "13px",
-                      cursor: "pointer",
-                    }}
-                  >
-                    🔒 Upgrade to Save Changes
-                  </button>
-                </Box>
-              )}
             </BlockStack>
-          </Card>
-        </Layout.Section>
-      </Layout>
+          )}
+        </BlockStack>
+
+      </BlockStack>
     </Page>
   );
 }
+

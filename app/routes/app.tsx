@@ -9,8 +9,45 @@ import { authenticate } from "../shopify.server";
 
 export const links = () => [{ rel: "stylesheet", href: polarisStyles }];
 
+// Track which shops have had the webhook registered this process lifetime
+const _webhookRegistered = new Set<string>();
+
+async function ensureOrdersCreatedWebhook(admin: any, shop: string) {
+  if (_webhookRegistered.has(shop)) return;
+  _webhookRegistered.add(shop);
+
+  try {
+    const appUrl = (process.env.SHOPIFY_APP_URL || "").replace(/\/$/, "");
+    const callbackUrl = `${appUrl}/webhooks/orders/create`;
+
+    const res = await admin.graphql(
+      `mutation RegisterOrdersWebhook($url: URL!) {
+        webhookSubscriptionCreate(
+          topic: ORDERS_CREATE
+          webhookSubscription: { callbackUrl: $url, format: JSON }
+        ) {
+          webhookSubscription { id }
+          userErrors { field message }
+        }
+      }`,
+      { variables: { url: callbackUrl } },
+    );
+    const json: any = await res.json();
+    const errs = json.data?.webhookSubscriptionCreate?.userErrors ?? [];
+    if (errs.length) {
+      console.log("[webhook-setup] orders/create:", errs[0]?.message);
+    } else {
+      console.log("[webhook-setup] orders/create registered for", shop);
+    }
+  } catch (e) {
+    console.error("[webhook-setup] failed:", e);
+  }
+}
+
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  await authenticate.admin(request);
+  const { admin, session } = await authenticate.admin(request);
+  console.log("[app-loader] shop:", session?.shop);
+  await ensureOrdersCreatedWebhook(admin, session.shop);
 
   return { apiKey: process.env.SHOPIFY_API_KEY || "" };
 };

@@ -1,0 +1,11 @@
+name = "upsellify-post-purchase-real"
+type = "checkout_post_purchase"
+uid = "11cfd09e-fb8b-e041-631b-eafba1ca6c05b22ac5c0"
+
+# [[metafields]]
+# namespace = "my-namespace"
+# key = "my-key"
+
+# [[metafields]]
+# namespace = "my-namespace"
+# key = "my-key-2"

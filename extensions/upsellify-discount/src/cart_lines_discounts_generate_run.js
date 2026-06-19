@@ -32,6 +32,16 @@ export function cartLinesDiscountsGenerateRun(input) {
   }
   if (!config?.campaigns?.length) return EMPTY;
 
+  console.log("[upsellify-discount] cart lines:", JSON.stringify(
+    input.cart.lines.map(l => ({
+      id: l.id,
+      productId: l.merchandise?.product?.id,
+      bundleId: l.bundleId?.value,
+      campaignId: l.campaignId?.value,
+    }))
+  ));
+  console.log("[upsellify-discount] campaigns in config:", config.campaigns.length);
+
   const candidates = [];
 
   // for (const campaign of config.campaigns) {
@@ -60,11 +70,13 @@ export function cartLinesDiscountsGenerateRun(input) {
   //   });
   // }
 for (const campaign of config.campaigns) {
-  // Group lines by bundle ID
+  // Group lines by bundle ID, matching only lines that belong to this campaign
   const bundleGroups = new Map();
   for (const line of input.cart.lines) {
     const bundleId = line.bundleId?.value;
     if (!bundleId) continue;
+    const lineCampaignId = line.campaignId?.value;
+    if (lineCampaignId && lineCampaignId !== campaign.campaignId) continue;
     const productId = line.merchandise?.product?.id;
     if (!productId || !campaign.productIds.includes(productId)) continue;
     if (!bundleGroups.has(bundleId)) bundleGroups.set(bundleId, []);
@@ -82,8 +94,19 @@ for (const campaign of config.campaigns) {
       ? { percentage: { value: tier.value } }
       : { fixedAmount: { amount: tier.value } };
 
+    const typeLabels = {
+      FBT_LIST: "FBT List",
+      FBT_AMAZON: "FBT Amazon",
+      FBT_CLASSIC: "FBT Classic",
+      FBT_ATC_POPUP: "FBT Popup",
+      ADDON_LIST: "Add-on List",
+      ADDON_CAROUSEL: "Add-on Carousel",
+      ADDON_GRID: "Add-on Grid",
+      CART_UPSELL: "Cart Upsell",
+    };
+    const label = typeLabels[campaign.campaignType] || "Bundle";
     candidates.push({
-      message: `Bundle: ${tier.value}${tier.valueType === "PERCENTAGE" ? "%" : ""} off`,
+      message: `${label}: ${tier.value}${tier.valueType === "PERCENTAGE" ? "%" : ""} off`,
       targets: bundleLines.map((l) => ({ cartLine: { id: l.id } })),
       value,
     });

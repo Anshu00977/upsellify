@@ -58,7 +58,7 @@ export async function syncShopifyDiscount({
         }
         if (tiers.length === 0) return null;
 
-        return { campaignId: c.id, productIds, tiers };
+        return { campaignId: c.id, campaignType: c.type, triggerType: c.triggerType, productIds, tiers };
       })
       .filter(Boolean),
   };
@@ -90,7 +90,7 @@ export async function syncShopifyDiscount({
       {
         variables: {
           automaticAppDiscount: {
-            title: "Selleasy bundle discount",
+            title: "Upsellify bundle discount",
             functionId,
             discountClasses: ["PRODUCT"],
             startsAt: new Date().toISOString(),
